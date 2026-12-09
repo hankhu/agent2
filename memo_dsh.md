@@ -584,6 +584,19 @@
     - 从底栏 `StatusBar` 中彻底移除 `long_operation`、`session_duration`、`tps` 及冗长 `status_text` 的重复输出；
     - 明确分工：上方 `ContextBar` 专门承载会话与运行时详细性能指标（Token 消耗、费用、会话时长 `⏱`、实时吞吐 `TPS`、上下文窗口比例 `ctx`、模型名称及慢操作提示）；下方 `StatusBar` 专注展示全局快捷键引导与精简状态（`[AGENT/PLAN/ASK]`、`idle/wait for input/busy`、`[YOLO/ALLOW-ALL]`），彻底消除视觉冗余。
 
+## 46. MCP 工具发现修复、依赖补全与错误透出 (v0.1.3.28)
+
+- **依赖与启动脚本修复**（`packages/agent2/pyproject.toml`、`run.sh`、`uv.lock`）：
+  - 在 `agent2` 主包依赖中补全 `mcp>=1.0`，并将 `run.sh` 改为 `exec uv run --package agent2 -m agent2.app.tui "$@"`，确保运行 TUI 时自动装配 `mcp` 依赖，不再因静默 `ImportError` 导致工具列表为空。
+- **MCP 客户端健壮性与协议兼容**（`src/agent2/mcp.py`）：
+  - 新增 `_normalize_param_type()` 与 `_format_mcp_error()`，兼容联合类型（`["string", "null"]`、`anyOf`/`oneOf`）、`enum`、`None` 字段及 `ExceptionGroup` 嵌套错误展开。
+  - `MCPManager.connect()` 改为并发连接所有启用服务器；`_discover_tools()` 支持 `nextCursor`/`next_cursor` 分页拉取；`_start_server_task()` 兼容 MCP 1.x 3 元组传输返回值，增加 `_connect_timeout`（30s）超时控制与工具发现失败后的连接清理，并记录每台服务器的最后错误（`get_server_error()`、`is_server_connecting()`）。
+- **TUI / CLI 同步与错误展示**（`src/agent2/app/tui/screens/chat.py`、`src/agent2/app/chat.py`）：
+  - `ChatScreen` 增加 `_mcp_init_done` 事件，`/tools` 与 `/mcp list` 等待后台 MCP 初始化完成后再渲染，并在 `/mcp list` 与 `/mcp enable` 中直接展示 `connecting...` 或真实连接错误详情，同时同步配置变更。
+  - CLI `_build_agent()` 将创建的 `MCPManager` 实例挂载到 `agent.mcp_manager`。
+- **测试覆盖与隔离修复**（`tests/test_mcp.py`、`tests/test_tui_modes.py`、`tests/test_package_split.py`）：
+  - 补充联合 Schema 归一化、分页工具发现、3 元组传输、异常清理、`ImportError`/部分失败、以及 TUI `/mcp list`、`/tools`、`/mcp enable` 报错测试；修复 `test_version_detection` 重载 `agent2` 未恢复版本号的测试隔离问题。
+
 
 
 

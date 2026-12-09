@@ -177,6 +177,10 @@ class ChatScreen(Screen):
         Binding("f3", "tab_skills", "Skills Tab", show=False),
     ]
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._mcp_init_done: asyncio.Event = asyncio.Event()
+
     def compose(self):  # type: ignore[override]
         yield TopTabBar(id="top-nav")
         yield MessageList(id="messages")
@@ -229,41 +233,59 @@ class ChatScreen(Screen):
         """Connect enabled MCP servers inside Textual's active event loop."""
         import os
 
-        # Skip connecting external MCP servers during automated testing unless explicitly enabled
-        if os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("AGENT2_TEST_MCP"):
-            return
-
-        from agent2.app.config import load_config
-        from agent2.mcp import MCPManager, MCPServerConfig
-
-        app: Agent2App = self.app  # type: ignore[assignment]
-        manager: MCPManager | None = getattr(app, "mcp_manager", None)
-        if manager is None:
-            cfg = load_config()
-            if cfg.mcp_servers:
-                servers = {
-                    k: MCPServerConfig.model_validate(v)
-                    for k, v in cfg.mcp_servers.items()
-                }
-                manager = MCPManager(servers)
-                app.mcp_manager = manager
-                app.agent.mcp_manager = manager  # type: ignore[attr-defined]
-
-        if not manager:
-            return
-
         try:
-            tools = await manager.connect()
-            for t in tools:
-                if t.name in app.agent.tool_registry:
-                    app.agent.tool_registry.unregister(t.name)
-                app.agent.tool_registry.register(t)
-            if hasattr(app.agent, "_auto_approved"):
-                app.agent._auto_approved.update(manager.always_allow_tools)
+            # Skip connecting external MCP servers during automated testing unless explicitly enabled
+            if os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("AGENT2_TEST_MCP"):
+                return
+
+            from agent2.app.config import load_config
+            from agent2.mcp import MCPManager, MCPServerConfig
+
+            app: Agent2App = self.app  # type: ignore[assignment]
+            manager: MCPManager | None = getattr(app, "mcp_manager", None)
+            if manager is None:
+                cfg = load_config()
+                if cfg.mcp_servers:
+                    servers = {
+                        k: MCPServerConfig.model_validate(v)
+                        for k, v in cfg.mcp_servers.items()
+                    }
+                    manager = MCPManager(servers)
+                    app.mcp_manager = manager
+                    app.agent.mcp_manager = manager  # type: ignore[attr-defined]
+
+            if not manager:
+                return
+
+            active_names = [
+                name for name, s_cfg in manager.servers.items() if not s_cfg.disabled
+            ]
+            if not active_names:
+                return
+
+            async def _connect_one(name: str) -> None:
+                try:
+                    tools = await manager.connect_server(name)
+                    for t in tools:
+                        if t.name in app.agent.tool_registry:
+                            app.agent.tool_registry.unregister(t.name)
+                        app.agent.tool_registry.register(t)
+                    if hasattr(app.agent, "_auto_approved"):
+                        app.agent._auto_approved.update(manager.always_allow_tools)
+                except BaseException as exc:
+                    import logging
+
+                    logging.getLogger(__name__).warning(
+                        "MCP server '%s' background init error: %s", name, exc
+                    )
+
+            await asyncio.gather(*(_connect_one(name) for name in active_names))
         except BaseException as exc:
             import logging
 
             logging.getLogger(__name__).warning("MCP background init error: %s", exc)
+        finally:
+            self._mcp_init_done.set()
 
     def _on_screen_resume(self, event: events.ScreenResume) -> None:
         super()._on_screen_resume(event)
@@ -1453,6 +1475,12 @@ class ChatScreen(Screen):
                     messages.add_system_message(f"Skill '{target}' not found. Type /skills to browse.")
 
         elif cmd in ("/tools", "/tool"):
+            mcp_event = getattr(self, "_mcp_init_done", None)
+            if mcp_event is not None and not mcp_event.is_set():
+                try:
+                    await asyncio.wait_for(mcp_event.wait(), timeout=10.0)
+                except asyncio.TimeoutError:
+                    pass
             tools = app.agent.tool_registry.list_tools()
             if not tools:
                 messages.add_system_message("ℹ️ No tools currently registered.")
@@ -1552,14 +1580,36 @@ class ChatScreen(Screen):
             manager = MCPManager(servers)
             app.mcp_manager = manager
             app.agent.mcp_manager = manager  # type: ignore[attr-defined]
+        else:
+            for srv_name, raw_srv in configured_servers.items():
+                if not manager.is_server_connected(srv_name):
+                    manager.servers[srv_name] = MCPServerConfig.model_validate(raw_srv)
+            for stale_name in [
+                k for k in list(manager.servers) if k not in configured_servers
+            ]:
+                if not manager.is_server_connected(stale_name):
+                    manager.servers.pop(stale_name, None)
 
         if not sub or sub == "list":
+            mcp_event = getattr(self, "_mcp_init_done", None)
+            if mcp_event is not None and not mcp_event.is_set():
+                try:
+                    await asyncio.wait_for(mcp_event.wait(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    pass
+
             if not configured_servers:
                 messages.add_system_message(
                     "ℹ️ No MCP servers configured.\n\n"
                     "Configure servers in [bold]~/.config/agent2/config.json[/bold] under [cyan]\"mcp_servers\"[/cyan]."
                 )
                 return
+
+            for srv_name, raw_srv in configured_servers.items():
+                if srv_name not in manager.servers:
+                    manager.servers[srv_name] = MCPServerConfig.model_validate(raw_srv)
+
+            from rich.markup import escape
 
             lines = [f"[bold cyan]MCP Servers ({len(configured_servers)} configured):[/bold cyan]"]
             for name, raw_srv in configured_servers.items():
@@ -1582,10 +1632,17 @@ class ChatScreen(Screen):
 
                 tools = manager.get_server_tools(name)
                 if tools:
-                    tool_names = ", ".join(f"[green]{t.name}[/green]" for t in tools)
+                    tool_names = ", ".join(f"[green]{escape(t.name)}[/green]" for t in tools)
                     lines.append(f"    [dim]Active Tools ({len(tools)}):[/dim] {tool_names}")
                 elif not is_disabled:
-                    lines.append("    [dim]Active Tools:[/dim] [dim italic]not connected or no tools discovered[/dim italic]")
+                    if hasattr(manager, "is_server_connecting") and manager.is_server_connecting(name):
+                        lines.append("    [dim]Active Tools:[/dim] [yellow italic]connecting...[/yellow italic]")
+                    elif hasattr(manager, "get_server_error") and (err := manager.get_server_error(name)):
+                        lines.append(f"    [dim]Active Tools:[/dim] [red]{escape(err)}[/red]")
+                    elif manager.is_server_connected(name):
+                        lines.append("    [dim]Active Tools:[/dim] [dim italic]connected (0 tools)[/dim italic]")
+                    else:
+                        lines.append("    [dim]Active Tools:[/dim] [dim italic]not connected or no tools discovered[/dim italic]")
 
                 if srv_cfg.always_allow:
                     allow_str = ", ".join(srv_cfg.always_allow)
@@ -1621,20 +1678,34 @@ class ChatScreen(Screen):
             manager.servers[matched_key] = srv_cfg
 
             try:
+                from rich.markup import escape
+
                 tools = await manager.connect_server(matched_key)
+                err = (
+                    manager.get_server_error(matched_key)
+                    if hasattr(manager, "get_server_error")
+                    else None
+                )
+                if err and not tools:
+                    messages.add_system_message(
+                        f"⚠️ MCP server '[bold]{matched_key}[/bold]' enabled in config, but failed to connect: {escape(err)}"
+                    )
+                    return
                 for t in tools:
                     if t.name in app.agent.tool_registry:
                         app.agent.tool_registry.unregister(t.name)
                     app.agent.tool_registry.register(t)
                 app.agent._auto_approved.update(manager.always_allow_tools)
-                tool_names = ", ".join(f"[green]{t.name}[/green]" for t in tools) if tools else "none"
+                tool_names = ", ".join(f"[green]{escape(t.name)}[/green]" for t in tools) if tools else "none"
                 messages.add_system_message(
                     f"✅ MCP server '[bold green]{matched_key}[/bold green]' enabled.\n"
                     f"Discovered {len(tools)} tools: {tool_names}"
                 )
             except Exception as exc:
+                from rich.markup import escape
+
                 messages.add_system_message(
-                    f"⚠️ MCP server '[bold]{matched_key}[/bold]' enabled in config, but failed to connect: {exc}"
+                    f"⚠️ MCP server '[bold]{matched_key}[/bold]' enabled in config, but failed to connect: {escape(str(exc))}"
                 )
 
         elif sub == "disable":

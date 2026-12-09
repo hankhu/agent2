@@ -538,4 +538,226 @@ async def test_mcp_manager_fallback_sse_to_http(monkeypatch):
     assert mock_connect_http.call_count == 1
 
 
+async def test_mcp_manager_connect_http_three_tuple_transport():
+    """Verify mcp 1.x 3-tuple transport (read, write, get_session_id) unpacks cleanly."""
+    from unittest.mock import AsyncMock, MagicMock
+    from agent2.mcp import MCPManager
+
+    cfg = MCPServerConfig(type="http", url="https://api.example.com/mcp")
+    manager = MCPManager({"test": cfg})
+
+    fake_tool_def = MagicMock()
+    fake_tool_def.name = "v1_http_tool"
+    fake_tool_def.description = "Tool over 3-tuple transport"
+    fake_tool_def.inputSchema = {"properties": {}}
+
+    fake_session = AsyncMock()
+    fake_session.initialize = AsyncMock()
+    fake_result = MagicMock()
+    fake_result.tools = [fake_tool_def]
+    fake_session.list_tools = AsyncMock(return_value=fake_result)
+
+    class FakeSessionCtx:
+        async def __aenter__(self):
+            return fake_session
+
+        async def __aexit__(self, *args):
+            pass
+
+    def fake_streamable_http_client(url, http_client=None):
+        class FakeTransportCtx:
+            async def __aenter__(self):
+                return ("read_stream", "write_stream", lambda: "session-1")
+
+            async def __aexit__(self, *args):
+                pass
+
+        return FakeTransportCtx()
+
+    tools = await manager._connect_http(
+        "test",
+        cfg,
+        lambda r, w: FakeSessionCtx(),
+        fake_streamable_http_client,
+    )
+    assert [t.name for t in tools] == ["v1_http_tool"]
+    await manager.close()
+
+
+async def test_mcp_manager_cleanup_and_error_on_discover_failure(monkeypatch):
+    """Verify failed _discover_tools cleans up task/session and unwraps ExceptionGroup errors."""
+    import sys
+    import types
+    from unittest.mock import AsyncMock
+    from agent2.mcp import MCPManager
+
+    class FakeSessionCtx:
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, *args):
+            pass
+
+    def fake_sse_client(url, headers=None):
+        class FakeTransportCtx:
+            async def __aenter__(self):
+                return ("read_stream", "write_stream")
+
+            async def __aexit__(self, *args):
+                pass
+
+        return FakeTransportCtx()
+
+    fake_mcp = types.ModuleType("mcp")
+    fake_mcp.ClientSession = lambda r, w: FakeSessionCtx()  # type: ignore[attr-defined]
+    fake_mcp_client = types.ModuleType("mcp.client")
+    fake_mcp_sse = types.ModuleType("mcp.client.sse")
+    fake_mcp_sse.sse_client = fake_sse_client  # type: ignore[attr-defined]
+    fake_mcp_sh = types.ModuleType("mcp.client.streamable_http")
+    fake_mcp_sh.streamable_http_client = fake_sse_client  # type: ignore[attr-defined]
+    fake_mcp_sh.create_mcp_http_client = None  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mcp", fake_mcp)
+    monkeypatch.setitem(sys.modules, "mcp.client", fake_mcp_client)
+    monkeypatch.setitem(sys.modules, "mcp.client.sse", fake_mcp_sse)
+    monkeypatch.setitem(sys.modules, "mcp.client.streamable_http", fake_mcp_sh)
+
+    manager = MCPManager({"broken": MCPServerConfig(type="sse", url="http://broken/sse")})
+    exc_group = ExceptionGroup("unhandled errors in a TaskGroup", [ConnectionError("refused")])
+    monkeypatch.setattr(manager, "_discover_tools", AsyncMock(side_effect=exc_group))
+
+    import pytest
+    with pytest.raises(ExceptionGroup):
+        await manager.connect_server("broken")
+
+    assert manager.is_server_connected("broken") is False
+    assert "broken" not in manager._server_tasks
+    err = manager.get_server_error("broken")
+    assert err is not None
+    assert "ConnectionError: refused" in err
+
+
+async def test_mcp_manager_missing_mcp_package(monkeypatch):
+    """Verify ImportError records error, raises from connect_server, and is handled in connect()."""
+    import builtins
+    import pytest
+    from agent2.mcp import MCPManager
+
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "mcp" or name.startswith("mcp."):
+            raise ImportError("No module named 'mcp'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+
+    manager = MCPManager({"srv": MCPServerConfig(type="sse", url="http://example.com/sse")})
+    with pytest.raises(RuntimeError, match="MCP package not installed"):
+        await manager.connect_server("srv")
+
+    assert "MCP package not installed" in (manager.get_server_error("srv") or "")
+
+    tools = await manager.connect()
+    assert tools == []
+    assert "MCP package not installed" in (manager.get_server_error("srv") or "")
+
+
+async def test_mcp_manager_connect_partial_failure(monkeypatch):
+    """Verify MCPManager.connect() returns tools from working servers when another fails."""
+    from agent2.mcp import MCPManager
+
+    ok_tool = _make_mcp_tool("good_tool", "works", {}, lambda **kw: "ok")
+    manager = MCPManager(
+        {
+            "bad": MCPServerConfig(type="sse", url="http://bad/sse"),
+            "good": MCPServerConfig(type="sse", url="http://good/sse"),
+        }
+    )
+
+    async def fake_connect_server(name: str):
+        if name == "bad":
+            manager._server_errors[name] = "TimeoutError: timed out"
+            raise TimeoutError("timed out")
+        manager._server_tools[name] = [ok_tool]
+        return [ok_tool]
+
+    monkeypatch.setattr(manager, "connect_server", fake_connect_server)
+    tools = await manager.connect()
+    assert [t.name for t in tools] == ["good_tool"]
+    assert manager.get_server_error("bad") == "TimeoutError: timed out"
+
+
+def test_make_mcp_tool_normalizes_union_and_null_schemas():
+    """Verify _make_mcp_tool handles union types, anyOf/oneOf, null descriptions, and null properties."""
+    async def noop(**kwargs):
+        return ""
+
+    tool_union = _make_mcp_tool(
+        name="union_tool",
+        description="Union schema tool",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": ["string", "null"],
+                    "description": None,
+                    "enum": ["a", "b"],
+                },
+                "limit": {
+                    "anyOf": [{"type": "null"}, {"type": "integer"}],
+                },
+                "flag": {
+                    "oneOf": [{"type": "boolean"}, {"type": "null"}],
+                },
+            },
+            "required": None,
+        },
+        call_fn=noop,
+    )
+    params = {p.name: p for p in tool_union.schema.parameters}
+    assert params["query"].type == "string"
+    assert params["query"].description == ""
+    assert params["query"].enum == ["a", "b"]
+    assert params["query"].required is False
+    assert params["limit"].type == "integer"
+    assert params["flag"].type == "boolean"
+
+    tool_empty = _make_mcp_tool(
+        name="empty_tool",
+        description="Empty props",
+        input_schema={"type": "object", "properties": None},
+        call_fn=noop,
+    )
+    assert tool_empty.schema.parameters == []
+
+
+async def test_mcp_manager_discover_tools_paginated():
+    """Verify _discover_tools follows next_cursor pagination across pages."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from agent2.mcp import MCPManager
+
+    manager = MCPManager({"srv": MCPServerConfig(type="sse", url="http://srv/sse")})
+    page1 = SimpleNamespace(
+        tools=[SimpleNamespace(name="tool_a", description="A", inputSchema={"properties": {}})],
+        nextCursor="cursor-2",
+    )
+    page2 = SimpleNamespace(
+        tools=[SimpleNamespace(name="tool_b", description="B", inputSchema={"properties": {}})],
+        nextCursor=None,
+    )
+
+    fake_session = AsyncMock()
+    fake_session.initialize = AsyncMock()
+    fake_session.list_tools = AsyncMock(side_effect=[page1, page2])
+
+    tools = await manager._discover_tools("srv", fake_session)
+    assert [t.name for t in tools] == ["tool_a", "tool_b"]
+    assert fake_session.list_tools.await_count == 2
+    assert fake_session.list_tools.await_args_list[0].kwargs == {}
+    assert fake_session.list_tools.await_args_list[1].kwargs == {"cursor": "cursor-2"}
+
+
+
+
 

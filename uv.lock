@@ -15,22 +15,31 @@ members = [
 
 [[package]]
 name = "agent2"
-version = "0.1.3.27"
+version = "0.1.3.28"
 source = { editable = "packages/agent2" }
 dependencies = [
     { name = "agent2-core" },
+    { name = "mcp" },
     { name = "textual" },
+]
+
+[package.optional-dependencies]
+mcp = [
+    { name = "mcp" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "agent2-core", editable = "." },
+    { name = "mcp", specifier = ">=1.0" },
+    { name = "mcp", marker = "extra == 'mcp'", specifier = ">=1.0" },
     { name = "textual", specifier = ">=1.0" },
 ]
+provides-extras = ["mcp"]
 
 [[package]]
 name = "agent2-core"
-version = "0.1.3.27"
+version = "0.1.3.28"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },

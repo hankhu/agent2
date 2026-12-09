@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.1.3.28] - 2026-12-09
+
+### Fixed
+- **默认包与本地环境 `mcp` 依赖缺失修复**：
+  - `packages/agent2/pyproject.toml` 为 `agent2` 主包补全 `mcp>=1.0` 依赖，`run.sh` 改用 `uv run --package agent2`，修复默认环境未安装 `mcp` 导致工具列表为空且静默失败的问题。
+- **TUI MCP 启动竞态与状态/错误透出**：
+  - 修复 TUI 启动后台连接 MCP 期间立即执行 `/mcp` 或 `/tools` 误报无工具的竞态问题，增加 `_mcp_init_done` 等待、实时状态（`connecting...`）与服务器错误详情展示（`/mcp list`、`/mcp enable`），并同步配置变更。
+- **MCP 协议与 Schema 兼容加固**：
+  - 支持 MCP 1.x 3 元组传输返回值与 `streamablehttp_client` 导出回退、联合类型（`["string", "null"]` / `anyOf` / `oneOf`）与 `None` 字段归一化、游标分页拉取工具（`nextCursor`/`next_cursor`）、连接/发现超时控制与失败清理，以及 `ExceptionGroup` 错误展开。
+- **版本探测测试隔离修复**：
+  - 修复 `tests/test_package_split.py::test_version_detection` 重载 `agent2` 后未恢复真实版本号导致的后续测试污染。
+
+### Changed
+- **MCP 并发连接与 CLI 管理器挂载**：
+  - `MCPManager.connect()` 与 TUI 后台初始化改为并发连接各启用服务器，单服务失败不再阻塞其他 MCP 工具注册；CLI `_build_agent()` 同步挂载 `agent.mcp_manager`。
+
 ## [0.1.3.27] - 2026-11-03
 
 ### Changed

@@ -661,6 +661,107 @@ async def test_tui_tools_command(tmp_path, monkeypatch):
         assert "file_read" in last_text
 
 
+@pytest.mark.asyncio
+async def test_tui_mcp_list_waits_for_init_and_shows_errors(monkeypatch, tmp_path) -> None:
+    """Verify /mcp list waits for _mcp_init_done, lists tools, and surfaces server errors."""
+    import asyncio
+    import json
+    from agent2.mcp import _make_mcp_tool
+    from agent2.app.tui.widgets.message_list import MessageList, SystemMessage
+
+    cfg_file = tmp_path / "config.json"
+    data = {
+        "mcp_servers": {
+            "good_srv": {"type": "http", "url": "https://example.com/good", "disabled": False},
+            "bad_srv": {"type": "sse", "url": "https://example.com/bad", "disabled": False},
+        }
+    }
+    cfg_file.write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.setattr("agent2.app.config.CONFIG_FILE", cfg_file)
+
+    app = Agent2App(agent=build_tui_agent())
+    async with app.run_test(size=(100, 30)) as pilot:
+        screen = pilot.app.screen
+        messages = screen.query_one("#messages", MessageList)
+
+        # Simulate background MCP initialization still in flight
+        screen._mcp_init_done.clear()
+        mock_tool = _make_mcp_tool("delayed_tool", "desc", {}, lambda **kw: "ok")
+
+        async def finish_init() -> None:
+            await asyncio.sleep(0.05)
+            app.mcp_manager._server_tools["good_srv"] = [mock_tool]
+            app.mcp_manager._server_sessions["good_srv"] = object()
+            app.mcp_manager._server_errors["bad_srv"] = "HTTPStatusError: [401] Unauthorized"
+            screen._mcp_init_done.set()
+
+        task = asyncio.create_task(finish_init())
+        await screen._handle_command("/mcp list")
+        await task
+        await pilot.pause()
+
+        sys_msgs = list(messages.query(SystemMessage))
+        assert len(sys_msgs) > 0
+        rendered = str(sys_msgs[-1].render())
+        assert "delayed_tool" in rendered
+        assert "HTTPStatusError: [401] Unauthorized" in rendered
+
+
+@pytest.mark.asyncio
+async def test_tui_tools_waits_for_mcp_init_and_enable_reports_error(monkeypatch, tmp_path) -> None:
+    """Verify /tools waits for _mcp_init_done and /mcp enable surfaces recorded server error."""
+    import asyncio
+    import json
+    from agent2.mcp import _make_mcp_tool
+    from agent2.app.tui.widgets.message_list import MessageList, SystemMessage
+
+    cfg_file = tmp_path / "config.json"
+    data = {
+        "mcp_servers": {
+            "broken_srv": {"type": "sse", "url": None, "disabled": True},
+        }
+    }
+    cfg_file.write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.setattr("agent2.app.config.CONFIG_FILE", cfg_file)
+
+    app = Agent2App(agent=build_tui_agent())
+    async with app.run_test(size=(100, 30)) as pilot:
+        screen = pilot.app.screen
+        messages = screen.query_one("#messages", MessageList)
+
+        # 1. /tools awaits _mcp_init_done
+        screen._mcp_init_done.clear()
+        delayed_tool = _make_mcp_tool("init_tool", "desc", {}, lambda **kw: "ok")
+
+        async def finish_init() -> None:
+            await asyncio.sleep(0.05)
+            app.agent.tool_registry.register(delayed_tool)
+            screen._mcp_init_done.set()
+
+        task = asyncio.create_task(finish_init())
+        await screen._handle_command("/tools")
+        await task
+        await pilot.pause()
+
+        sys_msgs = list(messages.query(SystemMessage))
+        assert "init_tool" in str(sys_msgs[-1].render())
+
+        # 2. /mcp enable reports recorded error when connect_server returns [] with error
+        async def fake_connect_error(name: str):
+            app.mcp_manager._server_errors[name] = "No URL specified for sse transport"
+            return []
+
+        monkeypatch.setattr(app.mcp_manager, "connect_server", fake_connect_error)
+        await screen._handle_command("/mcp enable broken_srv")
+        await pilot.pause()
+
+        sys_msgs = list(messages.query(SystemMessage))
+        rendered = str(sys_msgs[-1].render())
+        assert "failed to connect" in rendered
+        assert "No URL specified for sse transport" in rendered
+
+
+
 
 
 

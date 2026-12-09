@@ -516,6 +516,7 @@ def _build_agent(args: argparse.Namespace) -> tuple[ReActAgent, Any]:
     system_msg = ctx.build_system_prompt(system_msg)
 
     # ── MCP tools ───────────────────────────────────────────────
+    manager = None
     if cfg.mcp_servers and not args.no_tools:
         try:
             from agent2.mcp import MCPManager, MCPServerConfig
@@ -543,6 +544,7 @@ def _build_agent(args: argparse.Namespace) -> tuple[ReActAgent, Any]:
         tools=tools,
         verbose=True,
     )
+    agent.mcp_manager = manager  # type: ignore[attr-defined]
     return agent, ctx
 
 

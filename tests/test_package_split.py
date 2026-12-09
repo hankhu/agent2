@@ -62,5 +62,9 @@ def test_version_detection(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(importlib.metadata, "version", fake_version)
     import importlib
     import agent2
-    importlib.reload(agent2)
-    assert agent2.__version__ == "0.1.3.25"
+    try:
+        importlib.reload(agent2)
+        assert agent2.__version__ == "0.1.3.25"
+    finally:
+        monkeypatch.undo()
+        importlib.reload(agent2)
