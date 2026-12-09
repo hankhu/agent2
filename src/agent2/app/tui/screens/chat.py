@@ -81,6 +81,8 @@ SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/yolo", "YOLO / Autopilot mode: auto-approve operations & autonomous decisions (/yolo [on|off|show])"),
     ("/autopilot", "Alias for /yolo"),
     ("/allow-all", "Allow-all mode: auto-approve all operations (/allow-all [on|off|show])"),
+    ("/approvals", "View & edit persisted approval rules (tools, shell prefixes, path prefixes)"),
+    ("/approve", "Alias for /approvals"),
     ("/help", "Show help"),
     ("/h", "Alias for /help"),
     ("/exit", "Exit application"),
@@ -1219,6 +1221,15 @@ class ChatScreen(Screen):
             else:
                 messages.add_system_message("Usage: /allow-all [on|off|show]")
 
+        elif cmd in ("/approvals", "/approve"):
+            from agent2.app.tui.screens.approvals import ApprovalsScreen
+
+            def _on_tool_removed(tool_name: str) -> None:
+                if hasattr(app.agent, "_auto_approved"):
+                    app.agent._auto_approved.discard(tool_name)
+
+            self.app.push_screen(ApprovalsScreen(on_tool_removed=_on_tool_removed))
+
         elif cmd == "/clear":
             messages.clear_messages()
             messages.mount(WelcomeBanner(id="welcome-banner"))
@@ -1425,6 +1436,7 @@ class ChatScreen(Screen):
                 "  /setup [query]  Diagnose & setup configuration (models, providers, MCP)\n"
                 "  /yolo [on|off|show]      YOLO / Autopilot mode: auto-approve operations & autonomous decisions\n"
                 "  /allow-all [on|off|show] Allow-all mode: auto-approve all operations\n"
+                "  /approvals               View & edit persisted approval rules (tools, shell/path prefixes)\n"
                 "  /help           This help\n"
                 "  /exit           Quit\n"
                 "\n[bold cyan]Context Injection[/bold cyan]\n"

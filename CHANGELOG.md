@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.1.3.29] - 2026-12-09
+
+### Added
+- **Shell 命令前缀与路径白名单审批规则**：
+  - `agent2.app.approval` 扩展 `approvals.json` 结构，新增 `shell_prefixes`（Shell 命令前缀白名单）与 `path_prefixes`（路径前缀白名单），支持项目级与全局级持久化；匹配时自动校验词边界、规范路径防 `../` 越界，并拦截不安全的命令拼接/重定向/命令替换。
+  - `TUIReActAgent._execute_tool_calls()` 将 `tc.arguments` 传入 `is_tool_approved()`，实现参数级白名单自动放行。
+- **常见只读 Shell 命令自动 Approve**：
+  - 新增 `READONLY_SHELL_COMMANDS` 与 `is_readonly_shell_command()`，自动放行 `ls`、`env`、`ps`、`pwd`、`whoami`、`cat`、`head`、`tail`、`grep`、`rg`、`df`、`du` 等常见只读命令及纯只读管道，遇重定向/拼接/命令替换自动降级为人工审批。
+- **持久化 Approvals 查看与编辑界面（`/approvals`）**：
+  - 新增 `ApprovalsScreen` 模态管理界面（`/approvals`、别名 `/approve`），统一展示项目与全局持久化的 `Tool`、`Shell Prefix`、`Path Prefix` 规则及内置只读命令列表，支持交互式新增、编辑（`e`/`Enter`）与删除（`d`/`Delete`）并同步更新当前会话状态。
+
 ## [0.1.3.28] - 2026-12-09
 
 ### Fixed

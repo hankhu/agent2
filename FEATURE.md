@@ -1,6 +1,6 @@
 # Agent2 功能清单
 
-> 版本 0.1.3.28 — 模块化 AI Agent 系统框架，用于学习和研究 Agent 核心架构与设计模式。
+> 版本 0.1.3.29 — 模块化 AI Agent 系统框架，用于学习和研究 Agent 核心架构与设计模式。
 
 ---
 
@@ -223,11 +223,14 @@
 - **异步后台懒连接与秒级秒开**：TUI 启动时仅在内存实例化配置，网络握手全量移入后台异步 Worker 处理，启动耗时由数秒降至毫秒级（<0.3秒）。
 - 可选依赖：`uv pip install agent2[mcp]`（`mcp>=1.0`）。
 
-### 8.4 多级工具审批作用域 (`agent2.app.approval`)
+### 8.4 多级工具审批作用域与白名单规则 (`agent2.app.approval`)
 
 - conversation / project / global 三级审批持久化。
 - ConfirmCard 提供 `Approve once`、`In conversation`、`In project`、`Always approve`、`Reject` 五档选择。
 - 项目级授权写入 `<project>/.agent2/approvals.json`，全局授权写入 `~/.config/agent2/approvals.json`。
+- **细粒度白名单规则**：支持 `shell_prefixes`（Shell 命令前缀白名单）与 `path_prefixes`（路径前缀白名单，规范路径防越界），并拦截不安全的命令拼接/重定向/替换。
+- **常见只读命令自动放行**：内置 `ls`、`env`、`ps`、`cat`、`grep`、`rg` 等只读命令及纯只读管道自动 approve。
+- **持久化审批管理界面**：TUI 提供 `/approvals`（别名 `/approve`）模态界面（`ApprovalsScreen`），支持查看、新增、编辑与删除项目/全局持久化规则。
 
 ### 8.5 YOLO / Allow-all 模式
 

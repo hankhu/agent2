@@ -40,6 +40,7 @@ HELP_MARKDOWN = """
 - **/setup**: Diagnose and configure agent2-tui settings (API keys, models, MCP)
 - **/yolo** `[on|off|show]`: YOLO / Autopilot mode (auto-approve & autonomous decisions)
 - **/allow-all** `[on|off|show]`: Auto-approve all tool operations
+- **/approvals**: View and edit persisted approval rules (tools, shell prefixes, path prefixes)
 
 ### 📁 Context Injection
 - **@`<file path>`**: File/directory autocomplete and inline context injection

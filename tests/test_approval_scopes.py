@@ -10,14 +10,19 @@ import pytest
 from textual.widgets import Button
 
 from agent2.app.approval import (
+    add_approval_rule,
     get_global_approvals_path,
     get_project_approvals_path,
+    is_readonly_shell_command,
     is_tool_approved,
+    load_approval_rules,
     load_approved_tools,
     record_approval,
+    remove_approval_rule,
     save_approved_tool,
 )
 from agent2.app.tui.app import Agent2App, TUIReActAgent, restore_agent
+from agent2.app.tui.screens.approvals import ApprovalsScreen
 from agent2.app.tui.session import SessionManager
 from agent2.app.tui.widgets.confirm_modal import ConfirmCard
 from agent2.app.tui.widgets.message_list import MessageList
@@ -214,4 +219,190 @@ def test_agent_auto_approved_restoration(tmp_path: Path) -> None:
 
     restore_agent(new_agent, sm, "sess_test")
     assert new_agent._auto_approved == {"tool_a", "tool_b"}
+
+
+def test_readonly_shell_commands_auto_approved() -> None:
+    # Common read-only commands and safe read-only pipelines
+    assert is_readonly_shell_command("ls")
+    assert is_readonly_shell_command("ls -la /tmp")
+    assert is_readonly_shell_command("env")
+    assert is_readonly_shell_command("ps")
+    assert is_readonly_shell_command("ps aux | grep python")
+    assert is_readonly_shell_command("/bin/ls -la")
+
+    # Unsafe commands, redirections, chaining, and command substitutions must NOT pass
+    assert not is_readonly_shell_command("")
+    assert not is_readonly_shell_command("rm -rf /tmp/foo")
+    assert not is_readonly_shell_command("ls; rm -rf /")
+    assert not is_readonly_shell_command("ls && rm -rf /")
+    assert not is_readonly_shell_command("ls || rm -rf /")
+    assert not is_readonly_shell_command("ls > /tmp/out.txt")
+    assert not is_readonly_shell_command("env | sh")
+    assert not is_readonly_shell_command("echo $(rm -rf /)")
+    assert not is_readonly_shell_command("echo `whoami`")
+    assert not is_readonly_shell_command("ls\nrm -rf /")
+
+
+def test_shell_prefix_and_path_whitelist_rules(tmp_path: Path) -> None:
+    proj_dir = tmp_path / "project"
+    (proj_dir / ".agent2").mkdir(parents=True)
+    (proj_dir / "src").mkdir()
+    proj_approvals = proj_dir / ".agent2" / "approvals.json"
+    glob_approvals = tmp_path / "global_approvals.json"
+
+    with patch("agent2.app.approval.get_project_approvals_path", return_value=proj_approvals), \
+         patch("agent2.app.approval.get_global_approvals_path", return_value=glob_approvals), \
+         patch("agent2.app.approval.find_project_root", return_value=proj_dir):
+
+        # Built-in read-only shell commands auto-approved without any persisted rule
+        assert is_tool_approved("shell_exec", set(), cwd=proj_dir, arguments={"command": "ls -la"})
+        assert is_tool_approved("shell_exec", set(), cwd=proj_dir, arguments={"command": "env"})
+        assert is_tool_approved("shell_exec", set(), cwd=proj_dir, arguments={"command": "ps aux"})
+        assert not is_tool_approved("shell_exec", set(), cwd=proj_dir, arguments={"command": "git status"})
+
+        # Add shell prefix rule
+        assert add_approval_rule(proj_approvals, "shell_prefix", "git status")
+        assert is_tool_approved("shell_exec", set(), cwd=proj_dir, arguments={"command": "git status"})
+        assert is_tool_approved("shell_exec", set(), cwd=proj_dir, arguments={"command": "git status -s"})
+        assert not is_tool_approved("shell_exec", set(), cwd=proj_dir, arguments={"command": "git statusfoo"})
+        assert not is_tool_approved("shell_exec", set(), cwd=proj_dir, arguments={"command": "git status && rm -rf /"})
+        assert not is_tool_approved("shell_exec", set(), cwd=proj_dir, arguments={"command": "git push"})
+
+        # Add path prefix rule
+        assert not is_tool_approved("file_write", set(), cwd=proj_dir, arguments={"path": "src/app.py"})
+        assert add_approval_rule(proj_approvals, "path_prefix", "src/")
+        assert is_tool_approved("file_write", set(), cwd=proj_dir, arguments={"path": "src/app.py"})
+        assert is_tool_approved("file_write", set(), cwd=proj_dir, arguments={"path": str(proj_dir / "src" / "sub" / "a.py")})
+        # Traversal outside src/ and sibling dirs must NOT match
+        assert not is_tool_approved("file_write", set(), cwd=proj_dir, arguments={"path": "src/../secret.txt"})
+        assert not is_tool_approved("file_write", set(), cwd=proj_dir, arguments={"path": "src2/app.py"})
+
+        # Saving a tool approval preserves shell_prefixes & path_prefixes
+        save_approved_tool(proj_approvals, "custom_tool")
+        rules = load_approval_rules(proj_approvals)
+        assert "custom_tool" in rules.approved_tools
+        assert "git status" in rules.shell_prefixes
+        assert "src/" in rules.path_prefixes
+
+        # Removing rules works
+        assert remove_approval_rule(proj_approvals, "shell_prefix", "git status")
+        assert not is_tool_approved("shell_exec", set(), cwd=proj_dir, arguments={"command": "git status"})
+
+
+@pytest.mark.asyncio
+async def test_tui_agent_auto_approves_readonly_shell_and_whitelists(tmp_path: Path) -> None:
+    proj_dir = tmp_path / "project"
+    (proj_dir / ".agent2").mkdir(parents=True)
+    proj_approvals = proj_dir / ".agent2" / "approvals.json"
+    glob_approvals = tmp_path / "global_approvals.json"
+
+    @tool(name="shell_exec", description="mock shell")
+    def mock_shell_exec(command: str) -> str:
+        return f"ran: {command}"
+
+    @tool(name="file_write", description="mock file_write")
+    def mock_file_write(path: str, content: str) -> str:
+        return f"wrote: {path}"
+
+    add_approval_rule(proj_approvals, "shell_prefix", "pytest")
+    add_approval_rule(proj_approvals, "path_prefix", "allowed/")
+
+    with patch("agent2.app.approval.get_project_approvals_path", return_value=proj_approvals), \
+         patch("agent2.app.approval.get_global_approvals_path", return_value=glob_approvals), \
+         patch("agent2.app.approval.find_project_root", return_value=proj_dir), \
+         patch("pathlib.Path.cwd", return_value=proj_dir):
+
+        agent = TUIReActAgent(llm=DummyLLM(), tools=[mock_shell_exec, mock_file_write])
+        prompted: list[tuple[str, dict]] = []
+
+        async def mock_approval(tc):
+            prompted.append((tc.name, tc.arguments))
+            return "reject"
+
+        agent.approval_callback = mock_approval
+
+        def make_tc(tc_id: str, name: str, args: dict):
+            class _TC:
+                id = tc_id
+            _TC.name = name
+            _TC.arguments = args
+            return _TC()
+
+        # 1. Read-only shell commands & whitelisted prefix & whitelisted path -> no prompt!
+        res = await agent._execute_tool_calls([
+            make_tc("1", "shell_exec", {"command": "ls -la"}),
+            make_tc("2", "shell_exec", {"command": "env"}),
+            make_tc("3", "shell_exec", {"command": "ps"}),
+            make_tc("4", "shell_exec", {"command": "pytest -q"}),
+            make_tc("5", "file_write", {"path": "allowed/out.txt", "content": "hi"}),
+        ])
+        assert prompted == []
+        assert all(not m.tool_result.is_error for m in res)
+
+        # 2. Non-whitelisted command & path -> must prompt!
+        res2 = await agent._execute_tool_calls([
+            make_tc("6", "shell_exec", {"command": "rm -rf /tmp/nope"}),
+            make_tc("7", "file_write", {"path": "blocked/out.txt", "content": "no"}),
+        ])
+        assert len(prompted) == 2
+        assert all(m.tool_result.is_error for m in res2)
+
+
+@pytest.mark.asyncio
+async def test_approvals_screen_view_add_edit_delete(tmp_path: Path) -> None:
+    proj_dir = tmp_path / "project"
+    (proj_dir / ".agent2").mkdir(parents=True)
+    proj_approvals = proj_dir / ".agent2" / "approvals.json"
+    glob_approvals = tmp_path / "global_approvals.json"
+    save_approved_tool(proj_approvals, "risky_tool")
+
+    with patch("agent2.app.approval.get_project_approvals_path", return_value=proj_approvals), \
+         patch("agent2.app.approval.get_global_approvals_path", return_value=glob_approvals), \
+         patch("agent2.app.tui.screens.approvals.get_project_approvals_path", return_value=proj_approvals), \
+         patch("agent2.app.tui.screens.approvals.get_global_approvals_path", return_value=glob_approvals):
+
+        agent = TUIReActAgent(llm=DummyLLM(), tools=[risky_tool])
+        agent._auto_approved.add("risky_tool")
+        app = Agent2App(agent=agent)
+
+        async with app.run_test(size=(100, 32)) as pilot:
+            screen = ApprovalsScreen(cwd=proj_dir, on_tool_removed=agent._auto_approved.discard)
+            app.push_screen(screen)
+            await pilot.pause()
+
+            # 1. Existing rule is loaded
+            assert ("project", "tool", "risky_tool") in screen._entries
+
+            # 2. Add a shell_prefix rule via input + Save button
+            rule_input = screen.query_one("#rule-input")
+            rule_input.value = "uv run pytest"
+            await pilot.click("#btn-save")
+            await pilot.pause()
+            assert "uv run pytest" in load_approval_rules(proj_approvals).shell_prefixes
+
+            # 3. Edit the highlighted rule (risky_tool -> updated_tool)
+            opt_list = screen.query_one("#approvals-list")
+            opt_list.highlighted = 0
+            await pilot.click("#btn-edit")
+            await pilot.pause()
+            assert screen._editing == ("project", "tool", "risky_tool")
+            rule_input.value = "updated_tool"
+            await pilot.click("#btn-save")
+            await pilot.pause()
+            rules = load_approval_rules(proj_approvals)
+            assert "risky_tool" not in rules.approved_tools
+            assert "updated_tool" in rules.approved_tools
+            assert "risky_tool" not in agent._auto_approved
+
+            # 4. Delete the highlighted rule
+            opt_list.highlighted = 0
+            await pilot.click("#btn-delete")
+            await pilot.pause()
+            assert "updated_tool" not in load_approval_rules(proj_approvals).approved_tools
+
+            # 5. Close with Escape
+            await pilot.press("escape")
+            await pilot.pause()
+            assert not isinstance(app.screen, ApprovalsScreen)
+
 

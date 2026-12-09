@@ -198,7 +198,7 @@ class TUIReActAgent(ReActAgent):
                 self.allow_all
                 or self.yolo
                 or tc.name in self.SAFE_TOOLS
-                or is_tool_approved(tc.name, self._auto_approved)
+                or is_tool_approved(tc.name, self._auto_approved, arguments=tc.arguments)
             )
             needs_approval = not is_approved and self.approval_callback is not None
             if needs_approval:

@@ -597,6 +597,19 @@
 - **测试覆盖与隔离修复**（`tests/test_mcp.py`、`tests/test_tui_modes.py`、`tests/test_package_split.py`）：
   - 补充联合 Schema 归一化、分页工具发现、3 元组传输、异常清理、`ImportError`/部分失败、以及 TUI `/mcp list`、`/tools`、`/mcp enable` 报错测试；修复 `test_version_detection` 重载 `agent2` 未恢复版本号的测试隔离问题。
 
+## 47. 审批白名单规则、只读命令自动放行与持久化审批管理界面 (v0.1.3.29)
+
+- **Shell 命令前缀与路径白名单规则**（`src/agent2/app/approval.py`、`src/agent2/app/tui/app.py`）：
+  - 新增 `ApprovalRules` 数据结构及 `load_approval_rules()` / `save_approval_rules()` / `add_approval_rule()` / `remove_approval_rule()`，向后兼容既有 `approved_tools` 格式，扩展支持 `shell_prefixes` 与 `path_prefixes` 持久化字段。
+  - `matches_shell_prefix()` 按完整词边界匹配命令前缀并拦截危险控制符（`;`、`&&`、`||`、`|`、`>`、`<`、`` ` ``、`$()`、换行）；`matches_path_prefix()` 结合 `Path.resolve()` 与 `is_relative_to()` 防止 `../` 越界与兄弟目录前缀误匹配。
+  - `TUIReActAgent._execute_tool_calls()` 向 `is_tool_approved()` 传入 `arguments=tc.arguments`。
+- **常见只读 Shell 命令自动 Approve**（`src/agent2/app/approval.py`）：
+  - 新增 `READONLY_SHELL_COMMANDS`（包含 `ls`、`env`、`ps`、`printenv`、`pwd`、`whoami`、`cat`、`head`、`tail`、`grep`、`rg`、`df`、`du` 等）与 `is_readonly_shell_command()`，借助 `shlex` 分词支持纯只读管道（如 `ps aux | grep python`），遇到重定向/命令拼接/命令替换时自动回退至人工审批。
+- **持久化 Approvals 查看与编辑界面**（`src/agent2/app/tui/screens/approvals.py`、`src/agent2/app/tui/screens/chat.py`、`src/agent2/app/tui/screens/help.py`）：
+  - 新增 `ApprovalsScreen` 模态弹窗与 `/approvals`（别名 `/approve`）斜杠命令，统一展示项目级与全局级持久化规则及内置只读命令列表，支持交互式切换作用域/规则类型、新增、编辑（`e`/`Enter`）和删除（`d`/`Delete`），删除工具级授权时同步清理 `agent._auto_approved`。
+- **单元测试与 TUI 集成测试**（`tests/test_approval_scopes.py`）：
+  - 补充只读命令安全校验、Shell/路径白名单、`TUIReActAgent` 自动放行与拦截、以及 `ApprovalsScreen` 增删改查 UI 测试（64 passed）。
+
 
 
 
